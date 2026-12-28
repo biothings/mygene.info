@@ -22,6 +22,22 @@ class MyGeneDataBuilder(builder.DataBuilder):
         self.logger.info("This is the merge order: %s", other_sources)
         return other_sources
 
+    async def merge_sources(self, source_names, steps=("merge", "post"), batch_size=100000, ids=None, job_manager=None):
+        if "merge" in steps:
+            # build the ensembl2entrez map once, in a single process, before any merge batch needs it
+            self.logger.info("Preparing the ensembl2entrez map")
+            pinfo = self.get_pinfo()
+            pinfo["step"] = "ensembl2entrez-map"
+            job = await job_manager.defer_to_process(pinfo, self.mappers["ensembl2entrez"].prepare)
+            try:
+                await job
+            except Exception as e:
+                self.logger.exception("Failed preparing the ensembl2entrez map: %s", e)
+                raise
+        return await super().merge_sources(
+            source_names, steps=steps, batch_size=batch_size, ids=ids, job_manager=job_manager
+        )
+
     def get_predicates(self):
         def no_other_merge_job_for_ensembl_gene(job_manager):
             """

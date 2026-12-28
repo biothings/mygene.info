@@ -1,5 +1,6 @@
 import biothings.hub.databuild.mapper as mapper
-from biothings.utils.common import loadobj
+import gridfs
+from biothings.utils.common import dump2gridfs, loadobj
 
 
 class EntrezRetired2Current(mapper.IDBaseMapper):
@@ -22,30 +23,52 @@ class EntrezRetired2Current(mapper.IDBaseMapper):
 class Ensembl2Entrez(mapper.IDBaseMapper):
     """
     Mapper to convert ensembl _id to entrez type id.
+
+    Building the map needs every entrez gene id in memory (~13 GB), so it's done once per
+    build, by prepare(). Merge workers only load the resulting map (~1.6 GB).
     """
+
+    GENEID_FILE = "ncbi_gene_info__geneid_d.pyobj"
+    ENSEMBL_FILES = [
+        "ensembl_metazoa_gene__2entrezgene_list.pyobj",
+        "ensembl_protists_gene__2entrezgene_list.pyobj",
+        "ensembl_fungi_gene__2entrezgene_list.pyobj",
+        "ensembl_plant_gene__2entrezgene_list.pyobj",
+        "ensembl_gene__2entrezgene_list.pyobj",
+    ]
+    MAP_FILE = "ensembl2entrez__map.pyobj"
 
     def __init__(self, db_provider, retired2current, *args, **kwargs):
         super(Ensembl2Entrez, self).__init__("ensembl2entrez", *args, **kwargs)
         self.db_provider = db_provider
         self.retired2current = retired2current
 
+    def prepare(self):
+        """Build the map and store it in GridFS, unless the stored one is up to date."""
+        db = self.db_provider()
+        fs = gridfs.GridFS(db)
+        # upload dates of the files the map is made from
+        version = {fn: fs.get(fn).upload_date for fn in [self.GENEID_FILE] + self.ENSEMBL_FILES}
+        if fs.exists(self.MAP_FILE) and loadobj((self.MAP_FILE, db), mode="gridfs")[0] == version:
+            return
+
+        self.retired2current.load()
+        ensembl2entrez = {}
+        for li in self.ENSEMBL_FILES:
+            # filter out those deprecated entrez gene ids
+            for ensembl_id, entrez_id in loadobj((li, db), mode="gridfs"):
+                entrez_id = int(entrez_id)
+                if entrez_id in self.retired2current:
+                    ensembl2entrez[ensembl_id] = self.retired2current.translate(entrez_id)
+        self.retired2current.map = None  # free it, only the final map is needed now
+
+        # also removes chunks left behind if a previous run was killed while saving
+        fs.delete(self.MAP_FILE)
+        dump2gridfs((version, ensembl2entrez), self.MAP_FILE, db)
+
     def load(self):
         if self.map is None:
-            self.retired2current.load()
-            self.map = {}
-
-            for li in [
-                "ensembl_metazoa_gene__2entrezgene_list.pyobj",
-                "ensembl_protists_gene__2entrezgene_list.pyobj",
-                "ensembl_fungi_gene__2entrezgene_list.pyobj",
-                "ensembl_plant_gene__2entrezgene_list.pyobj",
-                "ensembl_gene__2entrezgene_list.pyobj",
-            ]:
-                # filter out those deprecated entrez gene ids
-                for ensembl_id, entrez_id in loadobj((li, self.db_provider()), mode="gridfs"):
-                    entrez_id = int(entrez_id)
-                    if entrez_id in self.retired2current:
-                        self.map[ensembl_id] = self.retired2current.translate(entrez_id)
+            _, self.map = loadobj((self.MAP_FILE, self.db_provider()), mode="gridfs")
 
 
 class Ensembl2EntrezRoot(mapper.IDBaseMapper):
