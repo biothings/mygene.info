@@ -9,7 +9,7 @@ Invocation: `/mygene-hub [what to do]`, for example `/mygene-hub dump uniprot` o
 
 ## Setup
 
-- `MYGENE_HUB_URL` holds the hub's address: `http://localhost:<HUB_API_PORT>` on the hub's server. If it isn't set, ask the user for the port and have the address added under `env` in `~/.claude/settings.json`. The hub also logs it when it starts: `Starting Hub API server on port …`. This repo is public: never write the address into it.
+- `MYGENE_HUB_URL` holds the hub's address: `http://<server>:<HUB_API_PORT>`. Use the server's name, not `localhost`: servers can share a home directory, and with it `~/.claude/settings.json`. If it isn't set, ask the user for the port and have the address added under `env` in `~/.claude/settings.json`. The hub also logs it when it starts: `Starting Hub API server on port …`. This repo is public: never write the address into it.
 - `hub.sh` means `${CLAUDE_SKILL_DIR}/hub.sh`. It runs `biothings-cli hub` against `MYGENE_HUB_URL` through `uvx`, so [uv](https://docs.astral.sh/uv/) must be installed. Don't call `biothings-cli hub` directly: without an address it uses port 7080, which may be another hub.
 
 ## Tools
@@ -18,14 +18,16 @@ Invocation: `/mygene-hub [what to do]`, for example `/mygene-hub dump uniprot` o
 |---|---|
 | Start a dump or upload | `hub.sh run --no-wait dump <source>` |
 | Wait for a job to finish | `hub.sh history <id> --wait`, as a background task |
-| What is running | `hub.sh run source_summary`: a status of `downloading` or `uploading`. `hub.sh jobs` shows the step each worker is on, builds included |
+| What is running | `hub.sh jobs`: the step each worker is on, scheduled dumps and builds included. `hub.sh run source_summary` shows a status of `downloading` or `uploading`, but not a dump that is still checking for new data |
 | Why a job failed | `hub.sh history <id> -v` |
 | Release, status, dates (UTC) and record counts of each source | `hub.sh run source_summary` |
 | Dump log | `curl -s "$MYGENE_HUB_URL/log/dataload/dump_<source>.log?lines=100"` |
 | Upload log | the same with `upload_<source>.<uploader>.log`, or `upload_<source>.log` if the uploader has the source's name |
 | Names of the logs | `curl -s "$MYGENE_HUB_URL/logs/dataload?json"` |
-| Live log of the whole hub | `journalctl -f -u <unit>`, as a background task. `systemctl list-units '*mygene*'` gives the unit |
+| Live log of the whole hub | `sudo journalctl -f -u <unit>`, as a background task. Don't add or change options: `sudo` may allow only this form, and without `sudo` the log looks empty. `systemctl list-units '*mygene*'` gives the unit: leave out the `.service` at its end, or `sudo` may refuse |
 | Contents of the loaded records | `mongosh`, see [Check the result](#check-the-result) |
+
+The times in the logs are in the server's own time zone, not in UTC like the dates in `source_summary`.
 
 `source_summary` prints every source. For one:
 
@@ -43,7 +45,7 @@ A source has one dumper and one or more uploaders, in `src/hub/dataload/sources/
 
 Before dumping or uploading a source, look in its code for:
 
-- `get_src_dump`: it reads another source's files. For example, `uniprot_pdb` copies a file that the upload of `uniprot` writes. Check the state of that source first.
+- `get_src_dump`: it reads another source's files. For example, `uniprot_pdb` copies a file that the upload of `uniprot` writes. Check the state of that source first. Look in the code it imports from other sources too: the uploaders of `ensembl_fungi`, `ensembl_metazoa`, `ensembl_plant` and `ensembl_protists` come from `ensembl`, which can read the files of `ncbi_gene`.
 - `DISABLED = True`: the dump does nothing. The records are only in MongoDB and can't be downloaded again.
 - `Manually download from`: the dump only fetches a small file, and someone has to put the data in the source's folder by hand.
 
@@ -68,7 +70,7 @@ The server can override `config_hub.py` too. If something isn't where it says, a
 
 ## Start and watch a job
 
-1. Note the source's release, record counts and dates from `source_summary`. Check there that it isn't `downloading` or `uploading` already.
+1. Note the source's release, record counts and dates from `source_summary`. Check there that it isn't `downloading` or `uploading` already, and with `hub.sh jobs` that no worker is on it.
 2. Start the job with `--no-wait` and keep the ID it prints. If the hub doesn't answer in time, look in `history` before trying again: the job may have started.
 3. Run `hub.sh history <id> --wait` as a background task, one per job. It ends when the job ends, with an error code if the job failed, and it keeps trying for 15 minutes if the hub can't be reached. Don't poll as well.
 4. Read the end of the dump log. `Nothing to dump` means the source has no new release: the job succeeds and no upload follows. `dump <source> --force` downloads it again, if the user wants that.
@@ -81,16 +83,17 @@ A finished job doesn't prove there is new data. A failed dump leaves the old rec
 
 1. In `source_summary`, the download date and the upload date of every uploader must be later than the start of the job. Compare the release and the record counts with those from before.
 2. Read the upload log of each uploader for errors.
-3. Compare the records with those they replaced, which the upload log names: `Renaming collection '<uploader>' to '<uploader>_archive_…'`. This counts the records that have each field; `_id` gives all the records:
+3. Compare the records with those they replaced, which the upload log names: `Renaming collection '<uploader>' to '<uploader>_archive_…'`. This counts the records that have each field, and each field directly inside those, such as `uniprot.TrEMBL`; `_id` gives all the records:
 
    ```sh
    mongosh --quiet "<uri>" --eval '
      const s = db.getSiblingDB("<DATA_SRC_DATABASE>");
-     const count = [{$project: {f: {$objectToArray: "$$ROOT"}}}, {$unwind: "$f"}, {$group: {_id: "$f.k", records: {$sum: 1}}}, {$sort: {_id: 1}}];
+     const inner = {$reduce: {input: {$cond: [{$isArray: "$f.v"}, "$f.v", ["$f.v"]]}, initialValue: [], in: {$setUnion: ["$$value", {$cond: [{$eq: [{$type: "$$this"}, "object"]}, {$map: {input: {$objectToArray: "$$this"}, as: "e", in: {$concat: [".", "$$e.k"]}}}, []]}]}}};
+     const count = [{$project: {f: {$objectToArray: "$$ROOT"}}}, {$unwind: "$f"}, {$project: {k: "$f.k", p: {$concatArrays: [[""], inner]}}}, {$unwind: "$p"}, {$group: {_id: {$concat: ["$k", "$p"]}, records: {$sum: 1}}}, {$sort: {_id: 1}}];
      for (const c of ["<archive collection>", "<uploader>"]) print(c, JSON.stringify(Object.fromEntries(s[c].aggregate(count).toArray().map(f => [f._id, f.records]))));'
    ```
 
-   Over a few million records, put `{$sample: {size: 400000}}` first in `count` and compare shares.
+   Over a few million records, put `{$sample: {size: 400000}}` first in `count` and compare shares. Changes deeper than that don't show: look at some records for those.
 4. Look at a few records behind every change you can't explain. Report counts before and after, and say what you didn't check.
 
 MongoDB is for reading only.
