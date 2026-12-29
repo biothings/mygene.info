@@ -22,6 +22,10 @@ DATA_HUB_DB_DATABASE = "mygene_hubdb"
 # Keep CPU-bound hub workers in forked processes.
 HUB_FREE_THREADED_WORKERS = False
 
+# Above this, in bytes, new jobs wait and idle workers are replaced to release their memory.
+# Running jobs aren't stopped: only a limit on the hub's service (MemoryMax) does that.
+HUB_MAX_MEM_USAGE = 40 * 1024**3
+
 
 # Hub name/icon url/version, for display purpose
 HUB_NAME = "MyGene Hub (prod)"
