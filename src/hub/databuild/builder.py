@@ -34,9 +34,13 @@ class MyGeneDataBuilder(builder.DataBuilder):
             except Exception as e:
                 self.logger.exception("Failed preparing the ensembl2entrez map: %s", e)
                 raise
-        return await super().merge_sources(
-            source_names, steps=steps, batch_size=batch_size, ids=ids, job_manager=job_manager
-        )
+        try:
+            return await super().merge_sources(
+                source_names, steps=steps, batch_size=batch_size, ids=ids, job_manager=job_manager
+            )
+        finally:
+            # threaded workers load the map in this object: free it
+            self.mappers["ensembl2entrez"].map = None
 
     def get_predicates(self):
         def no_other_merge_job_for_ensembl_gene(job_manager):

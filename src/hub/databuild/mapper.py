@@ -45,6 +45,8 @@ class Ensembl2Entrez(mapper.IDBaseMapper):
 
     def prepare(self):
         """Build the map and store it in GridFS, unless the stored one is up to date."""
+        # threaded workers all use this object, which outlives the build: don't keep the last build's map
+        self.map = None
         db = self.db_provider()
         fs = gridfs.GridFS(db)
         # upload dates of the files the map is made from
